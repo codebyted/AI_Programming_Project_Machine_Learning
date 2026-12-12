@@ -40,9 +40,11 @@ The app downloads historical stock prices, trains a **Random Forest regression m
 ```
 stock-price-predictor/
 │
-├── app.py              # Main Streamlit application
-├── requirements.txt    # Python dependencies
-└── README.md           # Documentation
+├── app.py                          # Main Streamlit application
+├── requirements.txt                # Python dependencies
+├── tests/test_model.py             # Feature and forecast tests (pytest)
+├── .streamlit/secrets.toml.example # Template for the optional news API key
+└── README.md                       # Documentation
 ```
 
 ---
@@ -51,7 +53,7 @@ stock-price-predictor/
 
 ### 1️⃣ Python Version
 
-* **Python 3.9 – 3.11 (recommended)**
+* **Python 3.10 or newer**
 
 Check version:
 
@@ -140,13 +142,21 @@ http://localhost:8501
 ### Features Engineered
 
 * Lag features (`lag_1` to `lag_5`)
-* Daily return
-* 5-day rolling mean
-* 5-day rolling standard deviation
+* Previous day's return
+* 5-day rolling mean of the previous 5 closes
+* 5-day rolling standard deviation of the previous 5 closes
+
+Every feature for day *t* uses prices up to day *t-1* only, so the model never sees the
+price it is asked to predict. The same rule is used when forecasting future days.
 
 ### Target Variable
 
-* **Close price**
+* **Daily return** (today's close vs. yesterday's), converted back to a **close price**
+  for the charts and metrics
+
+Random Forests cannot predict values outside the range they were trained on, so a model
+trained directly on prices goes flat as soon as a stock trends to new highs. Predicting
+returns avoids that.
 
 ---
 
@@ -177,29 +187,44 @@ Displayed directly in the UI as metric cards.
 ## 📰 News Integration
 
 * Fetches latest articles related to the company
-* Uses **NewsAPI**
+* Uses **NewsData.io** or **NewsAPI**, whichever key you provide
 * Displays headline, source, date, and link
 
 ### 🔑 News API Key Setup (Optional but Recommended)
 
-Create a free API key at:
+Create a free key at [newsdata.io](https://newsdata.io) (`NEWSDATA_API_KEY`) or
+[newsapi.org](https://newsapi.org) (`NEWS_API_KEY`). Never paste the key into `app.py`.
 
-```
-https://newsapi.org
+**Option 1: Streamlit secrets (also works on Streamlit Community Cloud)**
+
+```bash
+cp .streamlit/secrets.toml.example .streamlit/secrets.toml
+# then put your key in .streamlit/secrets.toml
 ```
 
-Then set it as an environment variable:
+**Option 2: environment variable**
 
 **Windows**
 
 ```bash
-set NEWS_API_KEY=your_api_key_here
+set NEWSDATA_API_KEY=your_api_key_here
 ```
 
 **macOS / Linux**
 
 ```bash
-export NEWS_API_KEY=your_api_key_here
+export NEWSDATA_API_KEY=your_api_key_here
+```
+
+Without a key the app still works; the news panel just shows a hint.
+
+---
+
+## 🧪 Tests
+
+```bash
+pip install pytest
+pytest
 ```
 
 ---
