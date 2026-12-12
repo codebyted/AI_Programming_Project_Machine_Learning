@@ -64,9 +64,13 @@ def create_features(df: pd.DataFrame, n_lags: int = 5) -> pd.DataFrame:
     for i in range(1, n_lags + 1):
         df[f"lag_{i}"] = df["Close"].shift(i)
 
-    df["return_1d"] = df["Close"].pct_change()
-    df["rolling_mean_5"] = df["Close"].rolling(window=5).mean()
-    df["rolling_std_5"] = df["Close"].rolling(window=5).std()
+    # Features for day t may only use prices up to day t-1. Computing them from
+    # the same day's Close leaks the target (Close_t = lag_1 * (1 + return_1d)),
+    # which inflates the test metrics and does not match forecast_future().
+    prev_close = df["Close"].shift(1)
+    df["return_1d"] = prev_close.pct_change()
+    df["rolling_mean_5"] = prev_close.rolling(window=5).mean()
+    df["rolling_std_5"] = prev_close.rolling(window=5).std()
 
     df = df.dropna().reset_index(drop=True)
     return df
@@ -83,10 +87,13 @@ def train_model(df: pd.DataFrame):
     ]
 
     X = df[feature_cols]
-    y = df["Close"]
+    # Trees cannot predict values outside the range seen in training, so a
+    # model trained on raw prices flatlines once a stock trends to new highs.
+    # Predict the day's return instead and turn it back into a price.
+    y_return = df["Close"] / df["lag_1"] - 1
 
-    X_train, X_test, y_train, y_test = train_test_split(
-        X, y, test_size=0.2, shuffle=False
+    X_train, X_test, r_train, _ = train_test_split(
+        X, y_return, test_size=0.2, shuffle=False
     )
 
     model = RandomForestRegressor(
@@ -94,8 +101,10 @@ def train_model(df: pd.DataFrame):
         random_state=42,
         n_jobs=-1,
     )
-    model.fit(X_train, y_train)
-    y_pred_test = model.predict(X_test)
+    model.fit(X_train, r_train)
+
+    y_test = df.loc[X_test.index, "Close"]
+    y_pred_test = X_test["lag_1"].to_numpy() * (1 + model.predict(X_test))
 
     return model, X_test, y_test, y_pred_test, feature_cols
 
@@ -118,12 +127,13 @@ def forecast_future(
     )
 
     future_rows = []
+    n_lags = sum(1 for c in feature_cols if c.startswith("lag_"))
 
     for date in future_dates:
         temp = {}
 
         # lags from most recent closes
-        for i in range(1, 6):
+        for i in range(1, n_lags + 1):
             temp[f"lag_{i}"] = closes[-i]
 
         temp_series = pd.Series(closes)
@@ -132,7 +142,8 @@ def forecast_future(
         temp["rolling_std_5"] = temp_series.iloc[-5:].std()
 
         X_future = pd.DataFrame([temp])[feature_cols]
-        pred_price = model.predict(X_future)[0]
+        pred_return = model.predict(X_future)[0]
+        pred_price = closes[-1] * (1 + pred_return)
 
         closes.append(pred_price)
         future_rows.append({"Date": date, "Predicted_Close": pred_price})
@@ -153,47 +164,73 @@ def compute_metrics(y_true, y_pred):
 # News fetching (easy UI level)
 # =========================================================
 
-@st.cache_data(show_spinner=False)
+def get_secret(name: str) -> str:
+    """Read a setting from Streamlit secrets, then the environment ("" if unset)."""
+    try:
+        value = st.secrets.get(name)
+    except Exception:  # no secrets.toml present
+        value = None
+    return value or os.environ.get(name, "")
+
+
+@st.cache_data(show_spinner=False, ttl=900)
 def fetch_news(company_query: str, max_articles: int = 5):
     """
-    Fetch latest news about the company using NewsAPI (or similar).
-    """
-    # 🔴 Put your real key string here:
-    api_key = "pub_4e0029b54c44d7aa944b45169c840a2f"
-    if not api_key:
-        return []
+    Fetch recent news about the company.
 
-    url = "https://newsapi.org/v2/everything"
-    params = {
-        "q": company_query,
-        "sortBy": "publishedAt",
-        "language": "en",
-        "pageSize": max_articles,
-        "apiKey": api_key,
-    }
+    Uses NewsData.io when NEWSDATA_API_KEY is set, otherwise NewsAPI.org when
+    NEWS_API_KEY is set. Keys come from .streamlit/secrets.toml or environment
+    variables, never from the code. Returns [] when no key is configured.
+    """
+    newsdata_key = get_secret("NEWSDATA_API_KEY")
+    newsapi_key = get_secret("NEWS_API_KEY")
+
+    if newsdata_key:
+        url = "https://newsdata.io/api/1/latest"
+        params = {
+            "apikey": newsdata_key,
+            "q": company_query,
+            "language": "en",
+            "size": max_articles,
+        }
+        items_key = "results"
+    elif newsapi_key:
+        url = "https://newsapi.org/v2/everything"
+        params = {
+            "q": company_query,
+            "sortBy": "publishedAt",
+            "language": "en",
+            "pageSize": max_articles,
+            "apiKey": newsapi_key,
+        }
+        items_key = "articles"
+    else:
+        return []
 
     try:
         resp = requests.get(url, params=params, timeout=15)
         if resp.status_code != 200:
-            # Optional: show status to debug
             st.warning(f"News API error: {resp.status_code}")
             return []
-        data = resp.json()
-        articles = data.get("articles", [])
-        cleaned = []
-        for art in articles:
-            cleaned.append(
-                {
-                    "title": art.get("title"),
-                    "source": art.get("source", {}).get("name"),
-                    "url": art.get("url"),
-                    "published_at": art.get("publishedAt"),
-                }
-            )
-        return cleaned
+        articles = resp.json().get(items_key) or []
     except Exception as e:
         st.warning(f"News fetch failed: {e}")
         return []
+
+    cleaned = []
+    for art in articles[:max_articles]:
+        source = art.get("source")
+        cleaned.append(
+            {
+                "title": art.get("title"),
+                # NewsAPI nests the source; NewsData.io returns flat fields.
+                "source": source.get("name") if isinstance(source, dict)
+                else art.get("source_name") or art.get("source_id"),
+                "url": art.get("url") or art.get("link"),
+                "published_at": art.get("publishedAt") or art.get("pubDate"),
+            }
+        )
+    return cleaned
 
 
 
@@ -335,11 +372,11 @@ def main():
     with price_col1:
         fig = px.line(data, x="Date", y="Close", title="Close Price")
         fig.update_layout(margin=dict(l=0, r=0, t=40, b=0), height=360)
-        st.plotly_chart(fig, use_container_width=True)
+        st.plotly_chart(fig, width="stretch")
 
     with price_col2:
         st.write("Recent data:")
-        st.dataframe(data.tail(10), use_container_width=True, height=360)
+        st.dataframe(data.tail(10), width="stretch", height=360)
 
     # ---------------- Features & model ----------------
     with st.spinner("Building features and training model..."):
@@ -370,6 +407,11 @@ def main():
         st.metric("R² score", f"{r2:,.3f}")
         st.markdown("</div>", unsafe_allow_html=True)
 
+    st.markdown(
+        "_MAE ≈ average error in price units; RMSE ≈ like MAE but punishes big errors; "
+        "R² ≈ how much of the price movement the model explains (1.0 is perfect)._"
+    )
+
     eval_df = pd.DataFrame(
         {
             "Date": df_feat["Date"].iloc[-len(y_test):],
@@ -384,7 +426,7 @@ def main():
         title="Actual vs Predicted (Test set)",
     )
     fig_eval.update_layout(margin=dict(l=0, r=0, t=40, b=0), height=360)
-    st.plotly_chart(fig_eval, use_container_width=True)
+    st.plotly_chart(fig_eval, width="stretch")
 
     # ---------------- Forecast ----------------
     st.subheader(f"Forecast for next {n_future_days} business days")
@@ -414,11 +456,11 @@ def main():
             title="Last 60 days + forecast",
         )
         fig_future.update_layout(margin=dict(l=0, r=0, t=40, b=0), height=360)
-        st.plotly_chart(fig_future, use_container_width=True)
+        st.plotly_chart(fig_future, width="stretch")
 
     with col_f2:
         st.write("Forecast values:")
-        st.dataframe(future_df, use_container_width=True)
+        st.dataframe(future_df, width="stretch")
 
         csv_bytes = future_df.to_csv(index=False).encode("utf-8")
         st.markdown("<div class='download-btn'>", unsafe_allow_html=True)
@@ -437,9 +479,9 @@ def main():
 
     if not articles:
         st.info(
-            "No news could be loaded. "
-            "If you want live headlines, create a free NewsAPI key at newsapi.org and set "
-            "the environment variable NEWS_API_KEY before running this app."
+            "No news could be loaded. For live headlines, set NEWSDATA_API_KEY "
+            "(newsdata.io) or NEWS_API_KEY (newsapi.org) in .streamlit/secrets.toml "
+            "or as an environment variable, then restart the app."
         )
     else:
         for art in articles:
@@ -457,11 +499,6 @@ def main():
         "This is a simplified educational model using only past prices. "
         "Real trading decisions should use deeper analysis and proper risk management."
     )
-
-st.markdown(
-    "_MAE ≈ average error in price units; RMSE ≈ like MAE but punishes big errors; "
-    "R² ≈ how much of the price movement the model explains (1.0 is perfect)._"
-)
 
 
 if __name__ == "__main__":
